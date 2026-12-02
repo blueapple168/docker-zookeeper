@@ -110,6 +110,16 @@ ENV ZOO_CONF_DIR=/conf \
 #    RHEL 8 系默认 dnf，yum 是软链；UOS 与 Kylin 包名一致
 # ---------------------------------------------------------------------
 RUN set -eux; \
+    # ---- 软件源修正（关键）----
+    # UOS 基础镜像的 UnionTechOS.repo 里 $StateMode 是未替换的占位符，
+    # 不替换会导致 URL 非法、repomd.xml 全部下载失败（All mirrors were tried）。
+    # 参照 blueapple168/kylin-uos-jdk-container 的 jdk17/Dockerfile 做法。
+    # 注意：绝对不能删除 /etc/yum.repos.d/*.repo —— 删了就没源可用了，
+    # 公网 runner 上装不了任何包（这个坑我踩过）。
+    if [ -f /etc/yum.repos.d/UnionTechOS.repo ]; then
+      sed -i "s/\$StateMode/ufu/g" /etc/yum.repos.d/UnionTechOS.repo;
+      echo "已修正 UnionTechOS.repo 的 \$StateMode 占位符";
+    fi; \
     # 包管理器兜底探测：先 command -v（看 PATH），再查绝对路径（PATH 异常时也能命中）
     #   UOS Server 20 (RHEL8 系) -> dnf/yum，用户管理包 shadow-utils
     #   Kylin V11 minimal        -> microdnf（没有 yum/dnf），用户管理包 shadow
