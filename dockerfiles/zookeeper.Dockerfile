@@ -18,7 +18,9 @@
 #   3. 沿用 31z4 的「启动时用环境变量生成 zoo.cfg」模型（K8s 友好）
 #   4. myid 支持从 Pod 序号自动推导，StatefulSet 所有副本共用一份配置
 #   5. 非 root 运行（uid 1000），适配 restricted PSA 与等保三级要求
-#   6. 入口/健康检查脚本用 POSIX sh 编写 —— Kylin minimal 镜像里没有 bash，
+#   6. 支持客户端密码认证（enforce.auth + superDigest）与集群间 TLS（quorum TLS），
+#      证书由 gen-certs.sh 生成，默认 100 年有效期
+#   7. 入口/健康检查脚本用 POSIX sh 编写 —— Kylin minimal 镜像里没有 bash，
 #      shebang 写 #!/bin/bash 会直接 "no such file or directory"
 # =====================================================================
 
@@ -90,6 +92,14 @@ ENV ZOO_CONF_DIR=/conf \
     ZOO_ADMINSERVER_ENABLED=true \
     ZOO_4LW_COMMANDS_WHITELIST="srvr,ruok,mntr,conf,stat" \
     ZOO_HEAP_PERCENTAGE=70 \
+    ZOO_ENFORCE_AUTH=false \
+    ZOO_AUTH_SCHEMES=digest \
+    ZOO_SSL_QUORUM_ENABLED=false \
+    ZOO_SSL_QUORUM_KEYSTORE=/certs/server.p12 \
+    ZOO_SSL_QUORUM_TRUSTSTORE=/certs/truststore.p12 \
+    ZOO_SSL_QUORUM_PASSWORD=changeit \
+    ZOO_SSL_QUORUM_CLIENT_AUTH=need \
+    ZOO_SSL_QUORUM_HOSTNAME_VERIFY=false \
     LANG=C.UTF-8 \
     TZ=Asia/Shanghai
 
@@ -119,7 +129,8 @@ RUN set -eux; \
     echo "用户管理包: ${SHADOW_PKG}"; \
     # 必需包 / 可选包分开：可选包（nc、ps 等）在 minimal 镜像里可能不存在，
     # 装不上不该让整个构建失败，健康检查脚本有 zkServer.sh 兜底
-    PKGS="ca-certificates curl tar gzip util-linux ${SHADOW_PKG}"; \
+    # openssl 供 gen-certs.sh 生成集群 TLS 证书使用
+    PKGS="ca-certificates curl tar gzip util-linux openssl ${SHADOW_PKG}"; \
     OPT_PKGS="procps-ng which hostname nmap-ncat"; \
     $PKG_MGR install -y --setopt=install_weak_deps=0 --nodocs $PKGS $OPT_PKGS \
       || $PKG_MGR install -y $PKGS $OPT_PKGS \
@@ -222,6 +233,7 @@ RUN groupadd -r zookeeper --gid="${ZK_GID}" 2>/dev/null || true && \
 # ---------------------------------------------------------------------
 COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=0755 scripts/healthcheck.sh       /usr/local/bin/healthcheck.sh
+COPY --chmod=0755 scripts/gen-certs.sh         /usr/local/bin/gen-certs.sh
 
 WORKDIR ${ZOOKEEPER_HOME}
 

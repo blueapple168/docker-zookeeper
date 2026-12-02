@@ -156,6 +156,82 @@ spec:
 | `ZOO_CFG_EXTRA` | 空 | 追加到 zoo.cfg 的任意 key=value |
 | `SERVER_JVMFLAGS` | 自动生成 | 显式设置则不覆盖 |
 
+## 客户端认证与集群 TLS
+
+### 客户端密码认证
+
+ZooKeeper **没有「连接时校验密码」的机制**，实际靠两步组合实现：
+
+```bash
+# 1) 强制认证：会话没做 addAuth 就拒绝一切请求
+-e ZOO_ENFORCE_AUTH=true
+-e ZOO_AUTH_SCHEMES=digest
+
+# 2) 管理员超级口令（可绕过 ACL）
+-e ZOO_SUPER_USER=super
+-e ZOO_SUPER_PASSWORD=<强密码>
+```
+
+客户端必须显式认证：
+
+```bash
+zkCli.sh -server zk-0.zk-headless:2181
+[zk: ...] addauth digest app:AppPass2026
+```
+
+**⚠️ digest 方案的固有限制**：ZooKeeper 的 digest 认证**不校验密码**。
+客户端把 `user:base64(sha1(user:pass))` 发给服务端，服务端只拿它跟 znode 的
+ACL（`digest:user:hash`）做匹配。「密码对不对」由 ACL 保证，而不是登录时校验。
+
+含义：
+
+- 只要 znode 上的 ACL 是 `digest:app:<hash>`，不知道密码的客户端就算
+  `addauth` 也构造不出匹配的 hash，访问会被拒 —— **这个层面是密码保护的**
+- 但如果 znode 是 `world:anyone` 的 ACL，任何人都能读写，
+  `enforce.auth` 只能拦住「完全没 addauth」的会话
+
+要**真正校验口令**，需要用 SASL/DIGEST-MD5（服务端持有凭据并校验）。
+那个方案需要给客户端也配 JAAS 文件，配置成本高，且很多客户端库支持不好，
+所以本镜像默认用 digest + ACL 的组合。
+
+### 集群间 TLS（quorum TLS）
+
+只加密 server 之间的数据同步与选主，**不影响客户端连接**（客户端加密是另一套
+`secureClientPort` 配置）。
+
+```bash
+# 1) 生成证书（默认 36500 天 = 100 年）
+docker run --rm -v $PWD/certs:/certs \
+  -e DAYS=36500 -e PASS=changeit \
+  -e CN=zk-0 -e SAN="DNS:zk-0.zk-headless,DNS:zk-1.zk-headless" \
+  <镜像> /usr/local/bin/gen-certs.sh
+
+# 2) 开启 quorum TLS
+-e ZOO_SSL_QUORUM_ENABLED=true
+-e ZOO_SSL_QUORUM_PASSWORD=changeit
+# 证书默认从 /certs/server.p12 与 /certs/truststore.p12 读取
+```
+
+**多节点必须共用同一个 CA**：先生成一次 CA，把 `ca.crt` + `ca.key` 放进
+Secret，每个节点用自己的 CN/SAN 签服务端证书。否则互相校验不过。
+
+为什么默认 100 年：内网自签场景下，证书过期会导致整个 quorum 失联，
+比证书被盗的风险更现实。靠轮换而非过期来管理。
+
+### 相关环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `ZOO_ENFORCE_AUTH` | false | 强制会话先 addAuth |
+| `ZOO_AUTH_SCHEMES` | digest | 允许的认证 scheme，逗号分隔 |
+| `ZOO_SUPER_USER` / `ZOO_SUPER_PASSWORD` | 空 | 管理员超级口令 |
+| `ZOO_SSL_QUORUM_ENABLED` | false | 开启集群间 TLS |
+| `ZOO_SSL_QUORUM_KEYSTORE` | /certs/server.p12 | quorum keystore |
+| `ZOO_SSL_QUORUM_TRUSTSTORE` | /certs/truststore.p12 | quorum truststore |
+| `ZOO_SSL_QUORUM_PASSWORD` | changeit | keystore/truststore 口令 |
+| `ZOO_SSL_QUORUM_CLIENT_AUTH` | need | need = 双向校验 |
+| `ZOO_SSL_QUORUM_HOSTNAME_VERIFY` | false | 是否校验对端主机名 |
+
 ## 已知限制
 
 - **Kylin 基础镜像名需按实际环境确认**（`versions.env` 里的 `BASE_IMAGE_KYLIN`）。

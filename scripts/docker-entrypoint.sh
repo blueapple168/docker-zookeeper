@@ -108,6 +108,66 @@ fi
 log "myid = $(cat "$ZOO_DATA_DIR/myid")"
 
 # -----------------------------------------------------------------------------
+# 认证（客户端必须带密码才能操作）
+#
+# ZooKeeper 没有「连接即校验密码」的机制，实际做法是两步：
+#   1) zookeeper.enforce.auth.enabled=true —— 会话没做 addAuth 就拒绝一切请求
+#   2) superDigest —— 管理员的超级口令（可绕过 ACL）
+#
+# digest 方案的固有限制：ZooKeeper 的 digest 认证不校验密码。客户端把
+# user:base64(sha1(user:pass)) 发给服务端，服务端只拿它跟 znode 的 ACL 匹配。
+# 也就是「密码对不对」由 ACL（digest:user:hash）保证，而不是登录时校验。
+# 需要真正校验口令请用 SASL/DIGEST-MD5，见 README「客户端认证」一节。
+# -----------------------------------------------------------------------------
+if [ "${ZOO_ENFORCE_AUTH:-false}" = "true" ]; then
+  echo "zookeeper.enforce.auth.enabled=true" >> "$CONFIG"
+  echo "zookeeper.enforce.auth.schemes=${ZOO_AUTH_SCHEMES:-digest}" >> "$CONFIG"
+  log "已启用强制认证，schemes=${ZOO_AUTH_SCHEMES:-digest}"
+fi
+
+# 管理员超级口令：把 user:pass 转成 ZooKeeper 认识的 digest 形式
+if [ -n "${ZOO_SUPER_USER:-}" ] && [ -n "${ZOO_SUPER_PASSWORD:-}" ]; then
+  digest=$(java -cp "${ZOOKEEPER_HOME}/lib/*:${ZOOKEEPER_HOME}/zookeeper.jar" \
+      org.apache.zookeeper.server.auth.DigestAuthenticationProvider \
+      "${ZOO_SUPER_USER}:${ZOO_SUPER_PASSWORD}" 2>/dev/null \
+      | sed -n "s/.*-> *//p" | head -1)
+  if [ -n "$digest" ]; then
+    echo "zookeeper.DigestAuthenticationProvider.superDigest=${digest}" >> "$CONFIG"
+    log "已配置管理员超级口令（用户 ${ZOO_SUPER_USER}）"
+  else
+    log "警告: 生成 superDigest 失败，管理员口令未生效"
+  fi
+fi
+
+# -----------------------------------------------------------------------------
+# 集群间通信 TLS（quorum TLS）
+#   只加密 server 之间的数据同步与选主，不影响客户端连接。
+#   证书由 gen-certs.sh 生成，默认 100 年有效期。
+# -----------------------------------------------------------------------------
+if [ "${ZOO_SSL_QUORUM_ENABLED:-false}" = "true" ]; then
+  KS="${ZOO_SSL_QUORUM_KEYSTORE:-/certs/server.p12}"
+  TS="${ZOO_SSL_QUORUM_TRUSTSTORE:-/certs/truststore.p12}"
+  PW="${ZOO_SSL_QUORUM_PASSWORD:-changeit}"
+  if [ ! -f "$KS" ] || [ ! -f "$TS" ]; then
+    log "错误: 开启 quorum TLS 但证书不存在 (keystore=$KS truststore=$TS)"
+    log "请先用 gen-certs.sh 生成，或挂载已有的 PKCS12 到上述路径"
+    exit 1
+  fi
+  {
+    echo "ssl.quorum.enabled=true"
+    echo "ssl.quorum.keyStore.location=$KS"
+    echo "ssl.quorum.keyStore.password=$PW"
+    echo "ssl.quorum.keyStore.type=PKCS12"
+    echo "ssl.quorum.trustStore.location=$TS"
+    echo "ssl.quorum.trustStore.password=$PW"
+    echo "ssl.quorum.trustStore.type=PKCS12"
+    echo "ssl.quorum.clientAuth=${ZOO_SSL_QUORUM_CLIENT_AUTH:-need}"
+    echo "ssl.quorum.hostnameVerification=${ZOO_SSL_QUORUM_HOSTNAME_VERIFY:-false}"
+  } >> "$CONFIG"
+  log "已启用集群间 TLS（clientAuth=${ZOO_SSL_QUORUM_CLIENT_AUTH:-need}）"
+fi
+
+# -----------------------------------------------------------------------------
 # JVM 堆：按容器内存 limit 的百分比（JDK 10+ 的 UseContainerSupport 默认开启）
 #   SERVER_JVMFLAGS 是 zkServer.sh 认的变量，用户显式给了就不覆盖
 # -----------------------------------------------------------------------------
