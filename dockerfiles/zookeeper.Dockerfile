@@ -181,9 +181,12 @@ RUN set -eux; \
       echo "警告: 未提供 JDK tarball SHA256，跳过校验（生产构建请填 ARG）"; \
     fi; \
     mkdir -p /usr/lib/jvm; \
+    # 用 tar -tzf 探测顶层目录名，不要用 find —— minimal 镜像没有 findutils，
+    # 会报 find: command not found（参照 kylin-uos-jdk-container 的做法）。
+    JDK_DIR="$(tar -tzf /tmp/jdk.tar.gz | head -n1 | cut -d/ -f1)"; \
+    echo "JDK 顶层目录: ${JDK_DIR}"; \
     tar -xzf /tmp/jdk.tar.gz -C /usr/lib/jvm; \
-    jhome="$(find /usr/lib/jvm -maxdepth 1 -mindepth 1 -type d | head -1)"; \
-    ln -sfn "${jhome}" /usr/lib/jvm/default-java; \
+    ln -sfn "/usr/lib/jvm/${JDK_DIR}" /usr/lib/jvm/default-java; \
     rm -f /tmp/jdk.tar.gz; \
     /usr/lib/jvm/default-java/bin/java -version
 
