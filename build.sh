@@ -30,8 +30,8 @@ cd "$(dirname "$0")"
 ZK_VERSION="${ZK_VERSION:-3.10.0}"
 JDK_MAJOR="${JDK_MAJOR:-17}"
 JDK_VERSION="${JDK_VERSION:-17.0.19_10}"
-REGISTRY="${REGISTRY:-mcr.dev.mop.cnpc:8443}"
-IMAGE_REPO="${IMAGE_REPO:-library/zookeeper}"
+REGISTRY="${REGISTRY:-ghcr.io/blueapple168}"
+IMAGE_REPO="${IMAGE_REPO:-zookeeper}"
 
 # 基础镜像：UOS 用已在本环境验证过的，Kylin 按实际镜像名覆盖
 BASE_IMAGE_UOS="${BASE_IMAGE_UOS:-ghcr.io/blueapple168/uos-server-20-1070a:latest}"

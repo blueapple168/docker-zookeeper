@@ -52,9 +52,9 @@ docker run --privileged --rm tonistiigi/binfmt --install all
 镜像 tag 规则：`<ZK版本>-<系统>[-<架构>]`，例如：
 
 ```
-mcr.dev.mop.cnpc:8443/library/zookeeper:3.10.0-uos
-mcr.dev.mop.cnpc:8443/library/zookeeper:3.10.0-kylin
-mcr.dev.mop.cnpc:8443/library/zookeeper:3.10.0-uos-amd64   # 只构单架构时
+ghcr.io/blueapple168/zookeeper:3.10.0-uos
+ghcr.io/blueapple168/zookeeper:3.10.0-kylin
+ghcr.io/blueapple168/zookeeper:3.10.0-uos-amd64   # 只构单架构时
 ```
 
 ## setuptools 版本修复（安全扫描）
@@ -112,7 +112,7 @@ spec:
         fsGroup: 1000                # 让 PVC 自动归到 1000
       containers:
         - name: zookeeper
-          image: mcr.dev.mop.cnpc:8443/library/zookeeper:3.10.0-uos
+          image: ghcr.io/blueapple168/zookeeper:3.10.0-uos
           env:
             - name: ZOO_STANDALONE_ENABLED
               value: "false"
