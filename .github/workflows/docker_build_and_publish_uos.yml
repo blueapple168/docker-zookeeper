@@ -210,9 +210,12 @@ jobs:
             tag="jdk-$(printf '%s' "${VER}" | tr '_' '+')"
             tag_enc="$(printf '%s' "${tag}" | sed 's/+/%2B/g')"
             url="https://github.com/adoptium/temurin${JDK_MAJOR}-binaries/releases/download/${tag_enc}/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
-            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
-                  --max-time 30 -I "$url" 2>/dev/null || echo "000")
-            if [ "$c" = "200" ]; then
+            # GitHub release 下载会 302 跳到 objects.githubusercontent.com，
+            # 必须用 -L 跟重定向；用 -r 0-0 只取 1 字节（等价于探活，比 HEAD 可靠，
+            # GitHub 对 HEAD 有时不返回 200）。成功码是 200 或 206。
+            c=$(curl -sSL -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
+                  --max-time 60 -r 0-0 "$url" 2>/dev/null || echo "000")
+            if [ "$c" = "200" ] || [ "$c" = "206" ]; then
               echo "✓ JDK 可达 (${jarch}): ${url}"
             else
               echo "::error::JDK tarball 不可达 (HTTP ${c}): ${url}"
