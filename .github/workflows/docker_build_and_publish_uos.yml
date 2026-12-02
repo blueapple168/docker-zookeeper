@@ -72,6 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      jdk_version: ${{ steps.jdk.outputs.version }}
       should_build: ${{ steps.check.outputs.should_build }}
       build_uos: ${{ steps.ver.outputs.build_uos }}
       build_kylin: ${{ steps.ver.outputs.build_kylin }}
@@ -130,24 +131,6 @@ jobs:
           fi
           echo "✓ 分发包齐全: ${BASE}/${DIST}.tar.gz"
 
-          # ---- JDK tarball 可达性校验（双架构）----
-          # Adoptium 的文件名必须精确匹配，否则 docker build 里 curl 会 404。
-          # 这里提前校验，避免两个 90 分钟的 job 白跑。
-          JDK_OK=1
-          for jarch in x86_64 aarch64; do
-            url="https://mirrors.tuna.tsinghua.edu.cn/Adoptium/${JDK_MAJOR}/jre/${jarch}/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${JDK_VERSION}.tar.gz"
-            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
-                  --max-time 30 -I "$url" 2>/dev/null || echo "000")
-            if [ "$c" = "200" ]; then
-              echo "✓ JDK 可达 (${jarch}): ${url}"
-            else
-              echo "::error::JDK tarball 不可达 (HTTP ${c}): ${url}"
-              echo "::error::请更新 versions.env / workflow env 里的 JDK_VERSION 为实际文件名中的版本"
-              JDK_OK=0
-            fi
-          done
-          [ "${JDK_OK}" = "1" ] || exit 1
-
           # ---- 系统开关：基础镜像不可达则跳过对应系统（不整体失败）----
           check_base() {
             local img="$1"
@@ -167,6 +150,56 @@ jobs:
             echo "::warning::BASE_IMAGE_KYLIN 未配置，跳过 Kylin"
             echo "build_kylin=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # 跟踪 Adoptium 官方最新 LTS，而不是在文件里写死版本号
+      #   官方发布页: https://adoptium.net/temurin/releases?version=17&os=any&arch=any
+      #   数据来源用同一官方 API（页面本身是前端渲染，抓 HTML 不可靠）：
+      #     https://api.adoptium.net/v3/assets/latest/<major>/hotspot
+      #   只认 GA 版（release_type=ga），API 的 latest 端点本身已排除 ea
+      - name: Resolve latest Adoptium JDK
+        id: jdk
+        env:
+          FALLBACK: ${{ env.JDK_VERSION }}
+        run: |
+          set -euo pipefail
+          echo "跟踪 Adoptium Temurin ${JDK_MAJOR} 最新 GA 版"
+
+          VER=""
+          for attempt in 1 2 3; do
+            json=$(curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
+              "https://api.adoptium.net/v3/assets/latest/${JDK_MAJOR}/hotspot?os=linux&architecture=x64&image_type=jre&vendor=eclipse" \
+              2>/dev/null || true)
+            if [ -n "${json}" ]; then
+              # 用 jq 单行解析：块标量里不能出现顶格行，否则 YAML 结构会被截断
+              # semver 形如 17.0.19+10，tarball 文件名里是 17.0.19_10（+ 换成 _）
+              VER=$(printf '%s' "${json}" | jq -r '.[0].version.semver // empty' 2>/dev/null | tr '+' '_' || true)
+            fi
+            [ -n "${VER}" ] && break
+            echo " 第 ${attempt} 次查询 Adoptium API 未拿到版本，重试"
+            sleep 5
+          done
+
+          if [ -z "${VER}" ]; then
+            echo "::warning::Adoptium API 不可达，回退到 workflow env 里的 JDK_VERSION=${FALLBACK}"
+            VER="${FALLBACK}"
+          fi
+          echo "Adoptium JDK 版本: ${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+          # 双架构 tarball 可达性校验：文件名必须精确匹配，否则 docker build 里 curl 会 404
+          ok=1
+          for jarch in x64 aarch64; do
+            url="https://mirrors.tuna.tsinghua.edu.cn/Adoptium/${JDK_MAJOR}/jre/${jarch}/linux/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
+            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
+                  --max-time 30 -I "$url" 2>/dev/null || echo "000")
+            if [ "$c" = "200" ]; then
+              echo "✓ JDK 可达 (${jarch}): ${url}"
+            else
+              echo "::error::JDK tarball 不可达 (HTTP ${c}): ${url}"
+              ok=0
+            fi
+          done
+          [ "${ok}" = "1" ] || exit 1
 
       - name: Check if already built
         id: check
@@ -282,7 +315,7 @@ jobs:
             --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
             --build-arg "ZK_VERSION=${VER}" \
             --build-arg "JDK_MAJOR=${JDK_MAJOR}" \
-            --build-arg "JDK_VERSION=${JDK_VERSION}" \
+            --build-arg "JDK_VERSION=${{ needs.detect.outputs.jdk_version }}" \
             --build-arg "BUILD_DATE=${BUILD_DATE}" \
             --platform "${{ matrix.platform }}" \
             --tag "${IMAGE_REPO}:${ARCH_TAG}" \
