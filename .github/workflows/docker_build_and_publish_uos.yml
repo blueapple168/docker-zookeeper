@@ -14,19 +14,22 @@
 #   kylin 变体: -kylin  + 浮动 tag kylin-latest
 #
 # 触发:
-# 1) schedule 每天 02:00 UTC 检测 Apache ZooKeeper 是否有新版本
+# 1) schedule 每周一 02:00 UTC 检测 Apache ZooKeeper stable 是否有新版本
 # 2) workflow_dispatch 手动触发（可指定 zk_version 强制版本 / force_build 跳过 tag 检查）
 # 3) push 到 main 分支且 Dockerfile / 脚本 / workflow 文件变更
 #
-# 版本判定: 解析 downloads.apache.org/zookeeper/ 的目录列表，排除
-# beta/alpha/rc，按 semver 取最大；并用 .sha512 存在性校验分发包齐全。
+# 版本判定: 解析 zookeeper.apache.org/releases.html 上标记为 (Stable) 的版本。
+# 该页同时有 current 与 stable 两条线（如 current 3.10.0 / stable 3.9.7），
+# 因此不能用「取最大版本」，必须按 (Stable) 标记精确匹配。
+# 再用 .sha512 存在性校验分发包齐全。
 # 用 git tag zookeeper-v<版本> 标记已构建版本，新版本才构建，成功后自动打 tag 闭环。
 # =====================================================================
 name: Docker Build and Publish (UOS/Kylin zookeeper)
 
 on:
   schedule:
-    - cron: "0 2 * * *"
+    # 每周一 02:00 UTC（北京 10:00）跟踪官方 stable
+    - cron: "0 2 * * 1"
   workflow_dispatch:
     inputs:
       zk_version:
@@ -91,21 +94,24 @@ jobs:
             VER="${INPUT_VER}"
             echo "使用手动指定版本: ${VER}"
           else
-            # downloads.apache.org/zookeeper/ 下列出的是各版本目录，
-            # 形如 <a href="zookeeper-3.10.0/">zookeeper-3.10.0/</a>。
-            # 排除 beta/alpha/rc 预发布，按版本号排序取最大。
-            curl -fsSL --retry 3 --max-time 60 \
-              https://downloads.apache.org/zookeeper/ -o /tmp/zk-index.html
+            # 只跟踪官方 releases 页上标记为 (Stable) 的版本：
+            #   https://zookeeper.apache.org/releases.html
+            # 注意：该页同时存在 current（当前功能版）与 stable（稳定版）两条线，
+            # 例如 3.10.0 是 current、3.9.7 是 stable。简单取最大版本会把
+            # current 误当成 stable，所以必须按 (Stable) 标记精确匹配。
+            curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
+              https://zookeeper.apache.org/releases.html -o /tmp/zk-releases.html
 
-            VER=$(grep -oE 'zookeeper-[0-9]+\.[0-9]+\.[0-9]+/' /tmp/zk-index.html \
-                  | sed 's|^zookeeper-||; s|/$||' \
-                  | sort -V -u | tail -1)
+            # 页面上稳定版以标题形式出现：### Apache ZooKeeper 3.9.7 (Stable)
+            VER=$(grep -oE 'ZooKeeper [0-9]+\.[0-9]+\.[0-9]+ \(Stable\)' /tmp/zk-releases.html \
+                  | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
 
             if [ -z "${VER}" ]; then
-              echo "::error::无法从 downloads.apache.org 解析出 ZooKeeper 版本号"
+              echo "::error::无法从 zookeeper.apache.org/releases.html 解析出 (Stable) 版本号"
+              echo "::error::页面结构可能已变更，可手工指定 zk_version 输入，或调整上面的解析正则"
               exit 1
             fi
-            echo "检测到官方最新稳定版本: ${VER}"
+            echo "检测到官方 stable 版本: ${VER}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 

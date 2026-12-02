@@ -27,7 +27,7 @@ cd "$(dirname "$0")"
 # ---------------------------------------------------------------------------
 # 默认参数（可被 versions.env 覆盖）
 # ---------------------------------------------------------------------------
-ZK_VERSION="${ZK_VERSION:-3.10.0}"
+ZK_VERSION="${ZK_VERSION:-3.9.7}"
 JDK_MAJOR="${JDK_MAJOR:-17}"
 JDK_VERSION="${JDK_VERSION:-17.0.19_10}"
 REGISTRY="${REGISTRY:-ghcr.io/blueapple168}"
