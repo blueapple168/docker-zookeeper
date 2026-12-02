@@ -162,40 +162,71 @@ jobs:
       #   数据来源用同一官方 API（页面本身是前端渲染，抓 HTML 不可靠）：
       #     https://api.adoptium.net/v3/assets/latest/<major>/hotspot
       #   只认 GA 版（release_type=ga），API 的 latest 端点本身已排除 ea
+      # 跟踪 Adoptium 官方最新 LTS
+      #   发布页: https://adoptium.net/temurin/releases?version=17&os=any&arch=any
+      #   数据来源用同一官方 API（页面是前端渲染，抓 HTML 不可靠）
       - name: Resolve latest Adoptium JDK
         id: jdk
         env:
           FALLBACK: ${{ env.JDK_VERSION }}
+          MIRROR: https://mirrors.tuna.tsinghua.edu.cn/Adoptium
         run: |
           set -euo pipefail
           echo "跟踪 Adoptium Temurin ${JDK_MAJOR} 最新 GA 版"
 
-          VER=""
+          # 1) 官方 API 取最新 GA 的 tarball 文件名。
+          #    不要用 version.semver 拼文件名 —— 实测 build 段会出现
+          #    17.0.21_100000002 这种异常值，拼出来 404。
+          #    binary.package.name 是权威文件名，直接用。
+          API_VER=""
           for attempt in 1 2 3; do
             json=$(curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
               "https://api.adoptium.net/v3/assets/latest/${JDK_MAJOR}/hotspot?os=linux&architecture=x64&image_type=jre&vendor=eclipse" \
               2>/dev/null || true)
             if [ -n "${json}" ]; then
-              # 用 jq 单行解析：块标量里不能出现顶格行，否则 YAML 结构会被截断
-              # semver 形如 17.0.19+10，tarball 文件名里是 17.0.19_10（+ 换成 _）
-              VER=$(printf '%s' "${json}" | jq -r '.[0].version.semver // empty' 2>/dev/null | tr '+' '_' || true)
+              name=$(printf '%s' "${json}" | jq -r '.[0].binary.package.name // empty' 2>/dev/null || true)
+              API_VER=$(printf '%s' "${name}" | sed -nE 's/.*hotspot_(.*)\.tar\.gz$/\1/p')
             fi
-            [ -n "${VER}" ] && break
+            [ -n "${API_VER}" ] && break
             echo " 第 ${attempt} 次查询 Adoptium API 未拿到版本，重试"
             sleep 5
           done
+          echo "Adoptium API 最新 GA: ${API_VER:-<查询失败>}"
+
+          # 2) 镜像站可用性。清华镜像同步有延迟，刚发布的版本可能还没有，
+          #    所以先试 API 版本，不可用则回退到镜像站目录里最新的那个。
+          has_on_mirror() {
+            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 2 --retry-all-errors \
+                  --max-time 30 -I \
+                  "${MIRROR}/${JDK_MAJOR}/jre/x64/linux/OpenJDK${JDK_MAJOR}U-jre_x64_linux_hotspot_$1.tar.gz" \
+                  2>/dev/null || echo "000")
+            [ "$c" = "200" ]
+          }
+
+          VER=""
+          if [ -n "${API_VER}" ] && has_on_mirror "${API_VER}"; then
+            VER="${API_VER}"
+            echo "使用 API 版本（镜像站已同步）: ${VER}"
+          else
+            echo "::warning::API 版本 ${API_VER:-<空>} 在镜像站不可用，回退到镜像站最新版本"
+            VER=$(curl -fsSL --retry 3 --max-time 60 \
+                    "${MIRROR}/${JDK_MAJOR}/jre/x64/linux/" 2>/dev/null \
+                  | grep -oE "OpenJDK${JDK_MAJOR}U-jre_x64_linux_hotspot_[0-9._]+\.tar\.gz" \
+                  | sed -E "s/.*hotspot_(.*)\.tar\.gz/\1/" \
+                  | sort -V -u | tail -1 || true)
+          fi
 
           if [ -z "${VER}" ]; then
-            echo "::warning::Adoptium API 不可达，回退到 workflow env 里的 JDK_VERSION=${FALLBACK}"
+            echo "::warning::镜像站也解析不到版本，回退到 workflow env 的 JDK_VERSION=${FALLBACK}"
             VER="${FALLBACK}"
           fi
-          echo "Adoptium JDK 版本: ${VER}"
+          echo "最终使用的 JDK 版本: ${VER}"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
-          # 双架构 tarball 可达性校验：文件名必须精确匹配，否则 docker build 里 curl 会 404
+          # 3) 双架构 tarball 最终确认（含 aarch64，API 只查了 x64）
           ok=1
           for jarch in x64 aarch64; do
-            url="https://mirrors.tuna.tsinghua.edu.cn/Adoptium/${JDK_MAJOR}/jre/${jarch}/linux/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
+            url="${MIRROR}/${JDK_MAJOR}/jre/${jarch}/linux/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
             c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
                   --max-time 30 -I "$url" 2>/dev/null || echo "000")
             if [ "$c" = "200" ]; then
