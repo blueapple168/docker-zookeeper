@@ -1,0 +1,421 @@
+# =====================================================================
+# 信创 (UOS / Kylin) ZooKeeper 镜像构建与发布 workflow
+#
+# 结构参考 docker-nginx 的 docker_build_and_publish_uos.yml：
+# - matrix os × platform：2 个系统 × 2 个平台 = 4 个独立 job，互不 cancel
+#     uos   : zookeeper.Dockerfile + BASE_IMAGE_UOS   -> ${ZK_VERSION}-uos
+#     kylin : zookeeper.Dockerfile + BASE_IMAGE_KYLIN -> ${ZK_VERSION}-kylin
+# - arm64 使用原生 ubuntu-24.04-arm runner（public 仓库免费），不走 QEMU 模拟
+# - 单平台 job 各自推 ${tag}-<arch>，最后由 merge-manifest job 合成 multi-arch manifest
+# - Trivy CVE 扫描（仅出报告，不阻断发布）
+#
+# 镜像仓库: ghcr.io/blueapple168/zookeeper
+#   uos   变体: -uos    + 浮动 tag uos-latest
+#   kylin 变体: -kylin  + 浮动 tag kylin-latest
+#
+# 触发:
+# 1) schedule 每天 02:00 UTC 检测 Apache ZooKeeper 是否有新版本
+# 2) workflow_dispatch 手动触发（可指定 zk_version 强制版本 / force_build 跳过 tag 检查）
+# 3) push 到 main 分支且 Dockerfile / 脚本 / workflow 文件变更
+#
+# 版本判定: 解析 downloads.apache.org/zookeeper/ 的目录列表，排除
+# beta/alpha/rc，按 semver 取最大；并用 .sha512 存在性校验分发包齐全。
+# 用 git tag zookeeper-v<版本> 标记已构建版本，新版本才构建，成功后自动打 tag 闭环。
+# =====================================================================
+name: Docker Build and Publish (UOS/Kylin zookeeper)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      zk_version:
+        description: "强制使用的 ZooKeeper 版本（如 3.10.0），留空自动检测最新稳定版"
+        required: false
+        default: ""
+      force_build:
+        description: "强制构建（忽略已构建 tag 检查，用于重推同版本镜像）"
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - "dockerfiles/**"
+      - "scripts/**"
+      - "versions.env"
+      - ".github/workflows/docker_build_and_publish_uos.yml"
+
+permissions:
+  contents: write     # tag-release job 打/推 git tag
+  packages: write     # 推送 GHCR 镜像
+
+env:
+  IMAGE_REPO: ghcr.io/blueapple168/zookeeper
+  # 基础镜像。Kylin 的名字必须与本仓库 Secrets/Vars 里的一致，
+  # 默认值只是占位，首次运行前请在仓库 Settings → Variables 里配置。
+  BASE_IMAGE_UOS: ghcr.io/blueapple168/uos-server-20-1070a:latest
+  BASE_IMAGE_KYLIN: ${{ vars.BASE_IMAGE_KYLIN || 'cr.kylinos.cn/kylin/kylin-server-minimal:v11-2503' }}
+  # JDK LTS。tarball 版本号必须与清华镜像目录下实际文件一致，否则 404
+  JDK_MAJOR: "17"
+  JDK_VERSION: "17.0.19_10"
+  # 构建日期：注入 setuptools 版本修复步骤，每次构建取当天
+  # （build.sh 本地构建时也用同样的规则，见 README）
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. 检测 Apache ZooKeeper 最新稳定版本，决定是否需要构建
+  # ------------------------------------------------------------------
+  detect:
+    name: Detect latest ZooKeeper stable
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      should_build: ${{ steps.check.outputs.should_build }}
+      build_uos: ${{ steps.ver.outputs.build_uos }}
+      build_kylin: ${{ steps.ver.outputs.build_kylin }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve ZooKeeper stable version
+        id: ver
+        env:
+          INPUT_VER: ${{ inputs.zk_version }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_VER}" ]; then
+            VER="${INPUT_VER}"
+            echo "使用手动指定版本: ${VER}"
+          else
+            # downloads.apache.org/zookeeper/ 下列出的是各版本目录，
+            # 形如 <a href="zookeeper-3.10.0/">zookeeper-3.10.0/</a>。
+            # 排除 beta/alpha/rc 预发布，按版本号排序取最大。
+            curl -fsSL --retry 3 --max-time 60 \
+              https://downloads.apache.org/zookeeper/ -o /tmp/zk-index.html
+
+            VER=$(grep -oE 'zookeeper-[0-9]+\.[0-9]+\.[0-9]+/' /tmp/zk-index.html \
+                  | sed 's|^zookeeper-||; s|/$||' \
+                  | sort -V -u | tail -1)
+
+            if [ -z "${VER}" ]; then
+              echo "::error::无法从 downloads.apache.org 解析出 ZooKeeper 版本号"
+              exit 1
+            fi
+            echo "检测到官方最新稳定版本: ${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+          # ---- 分发包存在性校验（构建前确认 tar.gz + sha512 都在）----
+          # 官方分发的是 -bin.tar.gz（带依赖 jar）；不带 -bin 的是源码包，不能用于运行
+          BASE="https://downloads.apache.org/zookeeper/zookeeper-${VER}"
+          DIST="apache-zookeeper-${VER}-bin"
+          ok=0
+          for attempt in 1 2 3; do
+            code=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
+                     --max-time 30 -I "${BASE}/${DIST}.tar.gz" 2>/dev/null || echo "000")
+            sha=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
+                     --max-time 30 -I "${BASE}/${DIST}.tar.gz.sha512" 2>/dev/null || echo "000")
+            if [ "${code}" = "200" ] && [ "${sha}" = "200" ]; then
+              ok=1; break
+            fi
+            echo " 第 ${attempt} 次校验未命中 (tar=${code}, sha512=${sha})"
+            sleep 5
+          done
+          if [ "${ok}" != "1" ]; then
+            echo "::error::ZooKeeper ${VER} 的分发包或 .sha512 在官方站点不存在"
+            exit 1
+          fi
+          echo "✓ 分发包齐全: ${BASE}/${DIST}.tar.gz"
+
+          # ---- JDK tarball 可达性校验（双架构）----
+          # Adoptium 的文件名必须精确匹配，否则 docker build 里 curl 会 404。
+          # 这里提前校验，避免两个 90 分钟的 job 白跑。
+          JDK_OK=1
+          for jarch in x86_64 aarch64; do
+            url="https://mirrors.tuna.tsinghua.edu.cn/Adoptium/${JDK_MAJOR}/jre/${jarch}/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${JDK_VERSION}.tar.gz"
+            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
+                  --max-time 30 -I "$url" 2>/dev/null || echo "000")
+            if [ "$c" = "200" ]; then
+              echo "✓ JDK 可达 (${jarch}): ${url}"
+            else
+              echo "::error::JDK tarball 不可达 (HTTP ${c}): ${url}"
+              echo "::error::请更新 versions.env / workflow env 里的 JDK_VERSION 为实际文件名中的版本"
+              JDK_OK=0
+            fi
+          done
+          [ "${JDK_OK}" = "1" ] || exit 1
+
+          # ---- 系统开关：基础镜像不可达则跳过对应系统（不整体失败）----
+          check_base() {
+            local img="$1"
+            # 用 skopeo 之外的轻量办法：直接问 registry 的 manifest 接口太依赖鉴权，
+            # 这里只做字符串非空判断；真正的可达性由 build 阶段的 pull 暴露。
+            [ -n "${img}" ]
+          }
+          if check_base "${BASE_IMAGE_UOS}"; then
+            echo "build_uos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::BASE_IMAGE_UOS 未配置，跳过 UOS"
+            echo "build_uos=false" >> "$GITHUB_OUTPUT"
+          fi
+          if check_base "${BASE_IMAGE_KYLIN}"; then
+            echo "build_kylin=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::BASE_IMAGE_KYLIN 未配置，跳过 Kylin"
+            echo "build_kylin=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check if already built
+        id: check
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          FORCE: ${{ inputs.force_build || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE}" = "true" ]; then
+            echo "强制构建模式，跳过版本 tag 检查"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --tags origin \
+             | awk '{print $2}' \
+             | grep -Fxq "refs/tags/zookeeper-v${VER}"; then
+            echo "zookeeper-v${VER} 已构建过，跳过"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "zookeeper-v${VER} 尚未构建，需要构建"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ------------------------------------------------------------------
+  # 2. 按系统 × 平台构建并推送单架构镜像
+  # ------------------------------------------------------------------
+  build-and-publish:
+    name: Build ${{ matrix.os_name }} (${{ matrix.platform }})
+    needs: detect
+    # 注意1: jobs.<id>.if 的 context 不含 matrix（用了会 "Unrecognized named-value"，
+    #        导致整个 workflow 文件无效）。os 开关下推到 steps 级 if。
+    # 注意2: if 表达式必须单行 —— YAML 折叠标量对更深缩进的行会保留换行。
+    if: needs.detect.outputs.should_build == 'true' && github.repository_owner == 'blueapple168'
+    runs-on: ${{ matrix.runner }}
+    # 按目标平台选 runner 架构，全部原生构建，不需要 QEMU：
+    #   linux/amd64 -> ubuntu-latest (x64)
+    #   linux/arm64 -> ubuntu-24.04-arm (arm64, public 仓库免费)
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # os_name 必须把所有值列在顶层数组；只写在 include 里会生成缺少
+        # platform/runner 的孤儿组合（runs-on 为空），整个 build job 创建失败。
+        os_name: [uos, kylin]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - os_name: uos
+            tag_suffix: -uos
+            floating_tag: uos-latest
+            enabled_ref: build_uos
+          - os_name: kylin
+            tag_suffix: -kylin
+            floating_tag: kylin-latest
+            enabled_ref: build_kylin
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    concurrency:
+      # 不同 os × platform 独立，避免互相 cancel
+      group: zookeeper-publish-${{ matrix.os_name }}-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      VER: ${{ needs.detect.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: image-tag
+        run: |
+          set -eux
+          tag="${VER}${{ matrix.tag_suffix }}"
+          platform_arch="${{ matrix.platform }}"
+          platform_arch="${platform_arch##*/}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "arch=${platform_arch}" >> "$GITHUB_OUTPUT"
+          echo "arch_tag=${tag}-${platform_arch}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push (${{ matrix.os_name }} / ${{ matrix.platform }})
+        id: build
+        if: needs.detect.outputs[matrix.enabled_ref] == 'true'
+        run: |
+          set -eux
+          ARCH_TAG='${{ steps.image-tag.outputs.arch_tag }}'
+          # 基础镜像按系统选择。用 shell 变量而不是步骤级 env 里的 env.* 上下文——
+          # 后者在 steps.<id>.env 里不保证可用，容易解析成空值。
+          case "${{ matrix.os_name }}" in
+            uos)   BASE_IMAGE="${BASE_IMAGE_UOS}" ;;
+            kylin) BASE_IMAGE="${BASE_IMAGE_KYLIN}" ;;
+            *) echo "未知系统: ${{ matrix.os_name }}" >&2; exit 1 ;;
+          esac
+          if [ -z "${BASE_IMAGE}" ]; then
+            echo "::error::${BASE_IMAGE} 为空，请检查仓库 Variables 里的基础镜像配置"
+            exit 1
+          fi
+          # ★ setuptools 版本修复用的日期：构建当天（YYYY.MM.DD）
+          BUILD_DATE="$(date -u +'%Y.%m.%d')"
+          echo "::group::Building os=${{ matrix.os_name }} platform=${{ matrix.platform }}"
+          echo "BASE_IMAGE=${BASE_IMAGE}"
+          echo "BUILD_DATE=${BUILD_DATE}"
+          docker buildx build \
+            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+            --build-arg "ZK_VERSION=${VER}" \
+            --build-arg "JDK_MAJOR=${JDK_MAJOR}" \
+            --build-arg "JDK_VERSION=${JDK_VERSION}" \
+            --build-arg "BUILD_DATE=${BUILD_DATE}" \
+            --platform "${{ matrix.platform }}" \
+            --tag "${IMAGE_REPO}:${ARCH_TAG}" \
+            --metadata-file "${GITHUB_WORKSPACE}/buildx-${ARCH_TAG}.json" \
+            --push \
+            -f dockerfiles/zookeeper.Dockerfile \
+            .
+          echo "::endgroup::"
+          digest=$(jq -r '."containerimage.digest"' "${GITHUB_WORKSPACE}/buildx-${ARCH_TAG}.json")
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "arch_tag=${ARCH_TAG}" >> "$GITHUB_OUTPUT"
+          echo "::notice::${IMAGE_REPO}:${ARCH_TAG} -> ${digest}"
+
+      - name: Run CVE scan (Trivy)
+        if: needs.detect.outputs[matrix.enabled_ref] == 'true'
+        uses: lhotari/sandboxed-trivy-action@f01374b6cc3bf7264ab238293e94f6db7ada6dd0 # v1.0.2
+        with:
+          scan-type: 'image'
+          scan-ref: '${{ env.IMAGE_REPO }}:${{ steps.image-tag.outputs.arch_tag }}'
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          output: 'scan_report_zookeeper_${{ matrix.os_name }}_${{ steps.image-tag.outputs.arch }}.txt'
+          # exit-code '0'：扫描只作为报告产出，不阻断发布（由人工审查）
+          exit-code: '0'
+          # 关键：显式声明被扫描镜像的平台。action 内部会 docker pull + docker save，
+          # 不指定平台时 docker 按 runner 架构解析 manifest，扫 arm64 镜像会报
+          # no matching manifest for linux/amd64 in the manifest list entries
+          trivy-env: |
+            TRIVY_PLATFORM=${{ matrix.platform }}
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
+
+      - name: Upload CVE scan report
+        if: always() && needs.detect.outputs[matrix.enabled_ref] == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan_report_zookeeper_${{ matrix.os_name }}_${{ steps.image-tag.outputs.arch }}.txt
+          path: scan_report_zookeeper_${{ matrix.os_name }}_${{ steps.image-tag.outputs.arch }}.txt
+          if-no-files-found: warn
+
+  # ------------------------------------------------------------------
+  # 3. 把各平台推的 ${tag}-amd64 / ${tag}-arm64 合成 multi-arch manifest
+  # ------------------------------------------------------------------
+  merge-manifest:
+    name: Merge manifest (${{ matrix.os_name }})
+    # always()：某个系统的某个 arch 失败时，不连带阻止其它系统的 manifest 合并
+    if: ${{ always() && needs.build-and-publish.result != 'skipped' && github.repository_owner == 'blueapple168' }}
+    needs: [detect, build-and-publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os_name: [uos, kylin]
+        include:
+          - os_name: uos
+            tag_suffix: -uos
+            floating_tag: uos-latest
+            enabled_ref: build_uos
+          - os_name: kylin
+            tag_suffix: -kylin
+            floating_tag: kylin-latest
+            enabled_ref: build_kylin
+    env:
+      VER: ${{ needs.detect.outputs.version }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        if: needs.detect.outputs[matrix.enabled_ref] == 'true'
+        run: |
+          set -eux
+          image_tag="${VER}${{ matrix.tag_suffix }}"
+
+          # 逐个确认两个 arch tag 均已推送成功；缺任一则跳过本系统的合并
+          # （另一个系统的 merge 仍会正常执行，job 之间相互独立）
+          missing=0
+          for arch in amd64 arm64; do
+            if ! docker buildx imagetools inspect "${IMAGE_REPO}:${image_tag}-${arch}" >/dev/null 2>&1; then
+              echo "::warning::${IMAGE_REPO}:${image_tag}-${arch} 不存在（该平台构建可能失败），跳过合并"
+              missing=1
+            fi
+          done
+          if [ "${missing}" = "1" ]; then
+            echo "::notice::os=${{ matrix.os_name }} 缺少平台镜像，未生成 multi-arch manifest"
+            exit 0
+          fi
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_REPO}:${image_tag}" \
+            --tag "${IMAGE_REPO}:${{ matrix.floating_tag }}" \
+            "${IMAGE_REPO}:${image_tag}-amd64" \
+            "${IMAGE_REPO}:${image_tag}-arm64"
+
+          echo "::notice::multi-arch manifest published: ${IMAGE_REPO}:${image_tag} (+ ${{ matrix.floating_tag }})"
+          docker buildx imagetools inspect "${IMAGE_REPO}:${image_tag}"
+
+  # ------------------------------------------------------------------
+  # 4. 构建成功后打 zookeeper-v<版本> tag，下次定时检测即跳过该版本
+  # ------------------------------------------------------------------
+  tag-release:
+    name: Tag zookeeper-v${{ needs.detect.outputs.version }}
+    needs: [detect, merge-manifest]
+    if: needs.detect.outputs.should_build == 'true' && github.repository_owner == 'blueapple168'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Create version tag
+        env:
+          VER: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 幂等：force_build 重跑同版本时 tag 已存在，跳过而不是失败
+          if git ls-remote --tags origin \
+             | awk '{print $2}' \
+             | grep -Fxq "refs/tags/zookeeper-v${VER}"; then
+            echo "::notice::zookeeper-v${VER} 已存在，跳过打 tag"
+            exit 0
+          fi
+          git tag -a "zookeeper-v${VER}" -m "ZooKeeper ${VER} (UOS + Kylin, amd64/arm64)"
+          git push origin "zookeeper-v${VER}"
+          echo "::notice::tagged zookeeper-v${VER}"
