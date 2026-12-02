@@ -169,7 +169,6 @@ jobs:
         id: jdk
         env:
           FALLBACK: ${{ env.JDK_VERSION }}
-          MIRROR: https://mirrors.tuna.tsinghua.edu.cn/Adoptium
         run: |
           set -euo pipefail
           echo "跟踪 Adoptium Temurin ${JDK_MAJOR} 最新 GA 版"
@@ -193,40 +192,24 @@ jobs:
           done
           echo "Adoptium API 最新 GA: ${API_VER:-<查询失败>}"
 
-          # 2) 镜像站可用性。清华镜像同步有延迟，刚发布的版本可能还没有，
-          #    所以先试 API 版本，不可用则回退到镜像站目录里最新的那个。
-          has_on_mirror() {
-            c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 2 --retry-all-errors \
-                  --max-time 30 -I \
-                  "${MIRROR}/${JDK_MAJOR}/jre/x64/linux/OpenJDK${JDK_MAJOR}U-jre_x64_linux_hotspot_$1.tar.gz" \
-                  2>/dev/null || echo "000")
-            [ "$c" = "200" ]
-          }
-
-          VER=""
-          if [ -n "${API_VER}" ] && has_on_mirror "${API_VER}"; then
-            VER="${API_VER}"
-            echo "使用 API 版本（镜像站已同步）: ${VER}"
-          else
-            echo "::warning::API 版本 ${API_VER:-<空>} 在镜像站不可用，回退到镜像站最新版本"
-            VER=$(curl -fsSL --retry 3 --max-time 60 \
-                    "${MIRROR}/${JDK_MAJOR}/jre/x64/linux/" 2>/dev/null \
-                  | grep -oE "OpenJDK${JDK_MAJOR}U-jre_x64_linux_hotspot_[0-9._]+\.tar\.gz" \
-                  | sed -E "s/.*hotspot_(.*)\.tar\.gz/\1/" \
-                  | sort -V -u | tail -1 || true)
+          # 2) 直接用 Adoptium 官方 GitHub Releases，不再走清华镜像。
+          #    API 返回的 binary.package.link 就是 GitHub release 地址，
+          #    用它的文件名反推版本号最可靠（semver 的 build 段不可信）。
+          if [ -z "${API_VER}" ]; then
+            echo "::warning::Adoptium API 不可达，回退到 workflow env 的 JDK_VERSION=${FALLBACK}"
+            API_VER="${FALLBACK}"
           fi
+          VER="${API_VER}"
 
-          if [ -z "${VER}" ]; then
-            echo "::warning::镜像站也解析不到版本，回退到 workflow env 的 JDK_VERSION=${FALLBACK}"
-            VER="${FALLBACK}"
-          fi
           echo "最终使用的 JDK 版本: ${VER}"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
-          # 3) 双架构 tarball 最终确认（含 aarch64，API 只查了 x64）
+          # 3) 双架构 tarball 最终确认（API 只查了 x64，aarch64 要单独确认）
           ok=1
           for jarch in x64 aarch64; do
-            url="${MIRROR}/${JDK_MAJOR}/jre/${jarch}/linux/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
+            tag="jdk-$(printf '%s' "${VER}" | tr '_' '+')"
+            tag_enc="$(printf '%s' "${tag}" | sed 's/+/%2B/g')"
+            url="https://github.com/adoptium/temurin${JDK_MAJOR}-binaries/releases/download/${tag_enc}/OpenJDK${JDK_MAJOR}U-jre_${jarch}_linux_hotspot_${VER}.tar.gz"
             c=$(curl -sS -o /dev/null -w "%{http_code}" --retry 3 --retry-all-errors \
                   --max-time 30 -I "$url" 2>/dev/null || echo "000")
             if [ "$c" = "200" ]; then

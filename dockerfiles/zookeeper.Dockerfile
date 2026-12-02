@@ -49,11 +49,12 @@ ARG ZK_VERSION=3.9.7
 
 # JDK：只支持 LTS（8/11/17/21），推荐 17（ZK 3.9+ 官方支持 8/11/17/21）
 ARG JDK_MAJOR=17
-# Adoptium tarball 里的完整版本号，必须与镜像目录下实际文件一致，否则 404
-#   https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jre/x64/linux/
-# 注意目录名是 x64（不是 x86_64），URL 里还有一段 /linux/，少一段就 404
+# Adoptium tarball 里的完整版本号，必须与 release 里的实际文件一致，否则 404
+# 来源：https://github.com/adoptium/temurin17-binaries/releases
+# 文件名形如 OpenJDK17U-jre_x64_linux_hotspot_17.0.21_10.tar.gz
+# 注意架构名是 x64（不是 x86_64）
 ARG JDK_VERSION=17.0.19_10
-ARG JAVA_MIRROR_BASE_URL=https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17
+ARG JAVA_MIRROR_BASE_URL=""
 ARG JDK_SUBDIR=jre
 # tarball 摘要。留空则跳过校验（内网镜像站通常没有 SHA256SUMS）；
 # 生产构建建议填上，值取自 Adoptium 官方 API v3/assets
@@ -151,8 +152,17 @@ RUN set -eux; \
       *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     tarball="OpenJDK${JDK_MAJOR}U-${JDK_SUBDIR}_${jarch}_linux_hotspot_${JDK_VERSION}.tar.gz"; \
-    # 目录结构: <mirror>/<major>/<jdk|jre>/<x64|aarch64>/linux/<tarball>\
-    url="${JAVA_MIRROR_BASE_URL}/${JDK_SUBDIR}/${jarch}/linux/${tarball}"; \
+    # 下载源：Adoptium 官方 GitHub Releases
+    #   https://github.com/adoptium/temurin<major>-binaries/releases/download/\
+    #     jdk-<ver>+<build>/OpenJDK<major>U-<jre|jdk>_<arch>_linux_hotspot_<ver>_<build>.tar.gz
+    # 注意 release tag 里的分隔符是 +（版本号里是 _），URL 里 + 要编码成 %2B
+    if [ -n "${JAVA_MIRROR_BASE_URL}" ]; then \
+      url="${JAVA_MIRROR_BASE_URL}/${JDK_SUBDIR}/${jarch}/linux/${tarball}"; \
+    else \
+      tag="jdk-$(printf '%s' "${JDK_VERSION}" | tr '_' '+')"; \
+      tag_enc="$(printf '%s' "${tag}" | sed 's/+/%2B/g')"; \
+      url="https://github.com/adoptium/temurin${JDK_MAJOR}-binaries/releases/download/${tag_enc}/${tarball}"; \
+    fi; \
     echo "下载 JDK: ${url}"; \
     curl -fsSL --retry 3 --retry-delay 2 --max-time 600 -o /tmp/jdk.tar.gz "${url}"; \
     if [ -n "${sha}" ]; then \
